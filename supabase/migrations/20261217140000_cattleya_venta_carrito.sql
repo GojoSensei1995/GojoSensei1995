@@ -1,17 +1,19 @@
 -- Carrito: cobra varios productos en una sola venta.
 -- p_items: [{"product_id": "<uuid>", "qty": 2}, ...]
 -- El precio y el nombre salen de la base, no del teléfono. Si un producto se repite, se suman las cantidades.
--- Turno abierto, vueltas e inventario los sigue validando el trigger sale_guard.
+-- Máximo 1.000 unidades por producto (sumando líneas repetidas), igual que registrar_venta.
+-- Turno abierto, total, vueltas e inventario los sigue validando el trigger sale_guard.
 -- registrar_venta (un solo producto) no cambia.
 create or replace function public.registrar_venta_carrito(p_items jsonb, p_payment text, p_received bigint, p_key text)
 returns uuid language plpgsql security invoker set search_path to '' as $$
 declare v_id uuid; v_items jsonb; v_total bigint; v_lines int; v_found int;
 begin
-  if p_key is null or length(trim(p_key)) = 0 then raise exception 'Falta la llave de la venta'; end if;
+  if nullif(trim(coalesce(p_key, '')), '') is null then raise exception 'Falta la llave de la venta; vuelve a intentar'; end if;
   select id into v_id from public.sale where uid = auth.uid() and idempotency_key = p_key;
   if found then return v_id; end if;
 
   if p_payment is null or p_payment not in ('efectivo','nequi') then raise exception 'Elige efectivo o Nequi'; end if;
+  if p_received is not null and p_received < 0 then raise exception 'El efectivo recibido no puede ser negativo'; end if;
   if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
     raise exception 'El carrito está vacío';
   end if;
@@ -27,6 +29,12 @@ begin
   end if;
   if exists (select 1 from jsonb_array_elements(p_items) e where (e->>'qty')::int <= 0) then
     raise exception 'La cantidad debe ser mayor que cero';
+  end if;
+  if exists (
+    select 1 from jsonb_array_elements(p_items) e
+    group by (e->>'product_id')::uuid having sum((e->>'qty')::int) > 1000
+  ) then
+    raise exception 'La cantidad máxima por producto es 1.000';
   end if;
 
   with c as (

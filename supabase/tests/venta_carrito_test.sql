@@ -43,7 +43,7 @@ select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_
 select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000004","qty":1}]','efectivo',0,'k5')$$,'Producto no encontrado o inactivo');
 select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000099","qty":1}]','efectivo',0,'k5')$$,'Producto no encontrado o inactivo');
 select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000001","qty":1}]','tarjeta',0,'k5')$$,'Elige efectivo o Nequi');
-select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000001","qty":1}]','efectivo',0,'  ')$$,'Falta la llave');
+select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000001","qty":1}]','efectivo',0,'  ')$$,'Falta la llave de la venta');
 select pg_temp.espera_error($$select public.registrar_venta_carrito((select jsonb_agg(jsonb_build_object('product_id','aaaaaaaa-0000-0000-0000-000000000002','qty',1)) from generate_series(1,101)),'nequi',0,'k5')$$,'más de 100');
 -- Un error a mitad no deja inventario descontado
 select name, stock from public.product order by name;
@@ -64,3 +64,11 @@ select sales_count, cash_sales, nequi_sales, expected_cash from public.shift_sum
 select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000001","qty":1},{"product_id":"aaaaaaaa-0000-0000-0000-000000000003","qty":1}]','nequi',0,'k9')$$,'No hay existencias suficientes de Pan');
 select name, stock from public.product where name in ('Arroz','Pan') order by 1;
 select count(*) from public.sale where idempotency_key='k9';
+
+-- 9. Reglas de la migración de estrés: tope de 1.000 por producto y recibido no negativo
+select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000002","qty":600},{"product_id":"aaaaaaaa-0000-0000-0000-000000000002","qty":500}]','nequi',0,'k10')$$,'La cantidad máxima por producto es 1.000');
+select pg_temp.espera_error($$select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000002","qty":1}]','efectivo',-1,'k11')$$,'no puede ser negativo');
+select public.registrar_venta_carrito('[{"product_id":"aaaaaaaa-0000-0000-0000-000000000002","qty":1000}]','nequi',0,'k12') is not null as mil_unidades_ok;
+-- El total guardado coincide con los precios de la base (sale_guard lo exige)
+select total = (select sum((e->>'price')::bigint * (e->>'qty')::int) from jsonb_array_elements(items) e) as total_cuadra
+  from public.sale where idempotency_key = 'k1';

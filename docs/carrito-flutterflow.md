@@ -5,7 +5,7 @@ La función actual `registrar_venta` (un solo producto) no cambia: la pantalla q
 
 ## 1. Lo que hay en Supabase
 
-Migración: `supabase/migrations/20261217130000_cattleya_venta_carrito.sql`
+Migración: `supabase/migrations/20261217140000_cattleya_venta_carrito.sql`
 
 ```
 registrar_venta_carrito(p_items jsonb, p_payment text, p_received bigint, p_key text) -> uuid
@@ -13,7 +13,7 @@ registrar_venta_carrito(p_items jsonb, p_payment text, p_received bigint, p_key 
 
 | Parámetro    | Qué va                                                              |
 |--------------|---------------------------------------------------------------------|
-| `p_items`    | `[{"product_id": "<uuid>", "qty": 2}, ...]` (máximo 100 líneas)      |
+| `p_items`    | `[{"product_id": "<uuid>", "qty": 2}, ...]` (máximo 100 líneas y 1.000 unidades por producto) |
 | `p_payment`  | `efectivo` o `nequi`                                                |
 | `p_received` | Efectivo que entrega el cliente. Con Nequi, 0. Con 0 en efectivo se toma el valor exacto |
 | `p_key`      | Llave única por venta (un UUID creado cuando se abre el carrito)    |
@@ -27,7 +27,8 @@ registrar_venta_carrito(p_items jsonb, p_payment text, p_received bigint, p_key 
 Mensajes de error que puede mostrar la app tal cual:
 `Abre un turno antes de vender`, `El carrito está vacío`, `El carrito tiene más de 100 líneas`,
 `Hay un producto del carrito sin datos válidos`, `La cantidad debe ser mayor que cero`,
-`Producto no encontrado o inactivo`, `Elige efectivo o Nequi`, `Falta la llave de la venta`,
+`La cantidad máxima por producto es 1.000`, `Producto no encontrado o inactivo`, `Elige efectivo o Nequi`,
+`El efectivo recibido no puede ser negativo`, `Falta la llave de la venta; vuelve a intentar`,
 `No hay existencias suficientes de <producto>: quedan <n>`, `El efectivo recibido es menor que el valor a pagar`.
 
 ## 2. FlutterFlow

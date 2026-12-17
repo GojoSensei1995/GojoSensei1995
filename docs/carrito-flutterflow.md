@@ -5,7 +5,7 @@ La función actual `registrar_venta` (un solo producto) no cambia: la pantalla q
 
 ## 1. Lo que hay en Supabase
 
-Migración: `supabase/migrations/20261217120000_cattleya_venta_carrito.sql`
+Migración: `supabase/migrations/20261217130000_cattleya_venta_carrito.sql`
 
 ```
 registrar_venta_carrito(p_items jsonb, p_payment text, p_received bigint, p_key text) -> uuid

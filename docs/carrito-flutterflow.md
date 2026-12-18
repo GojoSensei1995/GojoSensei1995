@@ -5,7 +5,7 @@ La función actual `registrar_venta` (un solo producto) no cambia: la pantalla q
 
 ## 1. Lo que hay en Supabase
 
-Migración: `supabase/migrations/20261217140000_cattleya_venta_carrito.sql`
+Migración: `supabase/migrations/20261218153713_cattleya_venta_carrito.sql`
 
 ```
 registrar_venta_carrito(p_items jsonb, p_payment text, p_received bigint, p_key text) -> uuid
@@ -58,6 +58,6 @@ Mensajes de error que puede mostrar la app tal cual:
 4. Si el cajero cambia el carrito después de un error, crear un `cartKey` nuevo.
 
 ## 3. Pendiente
-- Aplicar la migración en Supabase (ver estado en la conversación: el plan gratuito no permite ramas).
+- Migración aplicada en el proyecto principal de Supabase el 2026-12-18 (no hay ramas en el plan gratuito).
 - Hacer los pasos de la sección 2 en la rama `claude-cattleya-v2` de FlutterFlow.
 - No se une con main ni se publica hasta que lo apruebes.

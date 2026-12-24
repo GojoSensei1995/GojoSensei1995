@@ -12,15 +12,20 @@ const LLAVE_SESION = "cattleya.sesion";
 
 const estado = {
   sesion: null,      // { access_token, refresh_token, expires_at, user }
+  generacion: 0,     // sube al salir: una respuesta de la sesión anterior se descarta
   perfil: null,      // { display_name, shop_name }
   productos: [],
   turno: null,       // fila de shift_summary del turno abierto, o null
   carrito: new Map(),// product_id -> cantidad
   pago: "efectivo",
   recibido: "",
-  llave: null,       // llave de la venta en curso: la misma en cada reintento
+  // Cobro enviado y sin resultado claro: { llave, items, pago, recibido, total }. Mientras exista,
+  // el carrito no se puede cambiar y «Cobrar» reenvía exactamente lo mismo con la misma llave.
+  pendiente: null,
   cobrando: false,
   mensajeIngreso: "",
+  recuperacion: null, // sesión que llega con el enlace de «Olvidé mi contraseña»
+  datosListos: false, // ya se cargaron perfil, productos y turno de esta sesión
 };
 
 /* ---------- Utilidades ---------- */
@@ -45,7 +50,15 @@ function h(etiqueta, atributos, ...hijos) {
 
 const pesos = (n) => "$" + Math.round(Number(n) || 0).toLocaleString("es-CO");
 const soloDigitos = (t) => String(t || "").replace(/\D/g, "");
-const leerPesos = (t) => { const d = soloDigitos(t); return d === "" ? null : Number(d); };
+// Pesos enteros: «50000», «50.000», «$ 50.000». Vacío = null. Cualquier otra cosa (negativos,
+// centavos «50.000,00», letras) = NaN, para avisar en vez de cambiar el valor sin decir nada.
+function leerPesos(t) {
+  const s = String(t ?? "").trim().replace(/^\$\s*/, "");
+  if (s === "") return null;
+  if (/^\d{1,3}(\.\d{3})+$/.test(s) || /^\d{1,12}$/.test(s)) return Number(s.replace(/\./g, ""));
+  return NaN;
+}
+const esNumero = (n) => typeof n === "number" && Number.isFinite(n);
 const sinTildes = (t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 const hoyColombia = () => new Intl.DateTimeFormat("en-CA", { timeZone: ZONA }).format(new Date());
 const hora = (iso) => new Date(iso).toLocaleTimeString("es-CO", { timeZone: ZONA, hour: "numeric", minute: "2-digit" });
@@ -54,12 +67,12 @@ const nuevaLlave = () => (crypto.randomUUID ? crypto.randomUUID()
   : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""));
 
 let temporizadorAviso = null;
-function avisar(texto) {
+function avisar(texto, ms = 4000) {
   const el = document.getElementById("aviso");
   el.textContent = texto;
   el.hidden = false;
   clearTimeout(temporizadorAviso);
-  temporizadorAviso = setTimeout(() => { el.hidden = true; }, 4000);
+  temporizadorAviso = setTimeout(() => { el.hidden = true; }, ms);
 }
 
 function confirmar(texto, botonSi = "Sí", botonNo = "Cancelar") {
@@ -87,6 +100,11 @@ class ErrorApi extends Error {
   }
 }
 
+// ¿El servidor rechazó la petición antes de hacer algo? Solo un 4xx definitivo lo asegura. Sin
+// respuesta, con 408/429, con 5xx o con una respuesta ilegible, pudo haber quedado hecho.
+const rechazoSeguro = (e) => e instanceof ErrorApi && !e.red
+  && e.estadoHttp >= 400 && e.estadoHttp < 500 && e.estadoHttp !== 408 && e.estadoHttp !== 429;
+
 const MENSAJES = {
   weak_password: "La contraseña debe tener al menos 8 caracteres, con mayúscula, minúscula, número y símbolo.",
   email_address_invalid: "Ese correo no es válido. Revisa que esté bien escrito.",
@@ -95,6 +113,7 @@ const MENSAJES = {
   email_exists: "Ya hay una cuenta con ese correo. Ingresa o usa «Olvidé mi contraseña».",
   email_not_confirmed: "Confirma tu correo: te enviamos un enlace. Revisa también la carpeta de spam.",
   invalid_credentials: "Correo o contraseña incorrectos.",
+  same_password: "La contraseña nueva debe ser distinta de la anterior.",
   over_email_send_rate_limit: "Se enviaron muchos correos seguidos. Espera unos minutos y vuelve a intentar.",
   over_request_rate_limit: "Demasiados intentos seguidos. Espera un minuto y vuelve a intentar.",
   signup_disabled: "Por ahora no se pueden crear cuentas nuevas.",
@@ -111,11 +130,11 @@ function mensajeDe(error) {
 
 /* ---------- Supabase ---------- */
 
-async function pedir(ruta, { metodo = "GET", cuerpo, conSesion = true, encabezados = {} } = {}) {
-  if (conSesion) await asegurarSesion();
+async function pedir(ruta, { metodo = "GET", cuerpo, conSesion = true, encabezados = {}, token } = {}) {
+  if (conSesion && !token) await asegurarSesion();
   const control = new AbortController();
   const reloj = setTimeout(() => control.abort(), ESPERA_MS);
-  let r;
+  let r, texto;
   try {
     r = await fetch(SUPABASE_URL + ruta, {
       method: metodo,
@@ -123,11 +142,13 @@ async function pedir(ruta, { metodo = "GET", cuerpo, conSesion = true, encabezad
       headers: {
         apikey: SUPABASE_KEY,
         "Content-Type": "application/json",
-        ...(conSesion && estado.sesion ? { Authorization: "Bearer " + estado.sesion.access_token } : {}),
+        ...(token ? { Authorization: "Bearer " + token }
+          : conSesion && estado.sesion ? { Authorization: "Bearer " + estado.sesion.access_token } : {}),
         ...encabezados,
       },
       body: cuerpo === undefined ? undefined : JSON.stringify(cuerpo),
     });
+    texto = await r.text(); // el cuerpo también cuenta en el plazo y en los cortes de red
   } catch (e) {
     throw new ErrorApi(e.name === "AbortError"
       ? "No hubo respuesta. Revisa tu conexión e inténtalo de nuevo."
@@ -135,13 +156,15 @@ async function pedir(ruta, { metodo = "GET", cuerpo, conSesion = true, encabezad
   } finally {
     clearTimeout(reloj);
   }
-  const texto = await r.text();
-  let datos = null;
-  try { datos = texto ? JSON.parse(texto) : null; } catch { datos = texto; }
-  if (r.ok) return datos;
+  let datos = null, legible = true;
+  try { datos = texto ? JSON.parse(texto) : null; } catch { datos = texto; legible = false; }
+  if (r.ok) {
+    if (!legible) throw new ErrorApi("La respuesta llegó incompleta. Inténtalo de nuevo.", "ilegible", r.status, true);
+    return datos;
+  }
 
   const codigo = (datos && (datos.error_code || (typeof datos.code === "string" ? datos.code : null))) || String(r.status);
-  if (r.status === 401 && conSesion) {
+  if (r.status === 401 && conSesion && !token) {
     cerrarSesionLocal("Tu sesión se cerró. Ingresa de nuevo.");
     throw new ErrorApi("Tu sesión se cerró. Ingresa de nuevo.", codigo, 401);
   }
@@ -150,10 +173,21 @@ async function pedir(ruta, { metodo = "GET", cuerpo, conSesion = true, encabezad
   if (codigo === "P0001" && original) throw new ErrorApi(original, codigo, r.status); // mensajes de la base, ya en español
   if (codigo === "23505") throw new ErrorApi("Eso ya existe.", codigo, r.status);
   if (codigo === "23514") throw new ErrorApi("Algún valor no es válido. Revisa los números.", codigo, r.status);
+  if (r.status >= 500) throw new ErrorApi("El servidor no respondió bien (" + r.status + "). Inténtalo de nuevo.", codigo, r.status);
   throw new ErrorApi("No se pudo completar (" + codigo + "). Inténtalo de nuevo.", codigo, r.status);
 }
 
 const rest = (ruta, opciones) => pedir("/rest/v1/" + ruta, opciones);
+
+// Trae todas las filas, de a 1.000 (el tope de filas por respuesta de Supabase).
+async function todas(ruta) {
+  const filas = [];
+  for (let desde = 0; ; desde += 1000) {
+    const parte = await rest(ruta, { encabezados: { Range: desde + "-" + (desde + 999), "Range-Unit": "items" } }) || [];
+    filas.push(...parte);
+    if (parte.length < 1000) return filas;
+  }
+}
 
 function guardarSesion(datos) {
   estado.sesion = {
@@ -170,22 +204,27 @@ async function asegurarSesion() {
   const s = estado.sesion;
   if (!s) throw new ErrorApi("Ingresa para continuar.", "sin_sesion", 401);
   if (s.expires_at - Date.now() / 1000 > 60) return;
+  const gen = estado.generacion;
   renovando = renovando || pedir("/auth/v1/token?grant_type=refresh_token", {
     metodo: "POST", conSesion: false, cuerpo: { refresh_token: s.refresh_token },
-  }).then(guardarSesion).catch((e) => {
-    if (!e.red) cerrarSesionLocal("Tu sesión se cerró. Ingresa de nuevo.");
+  }).then((datos) => { if (gen === estado.generacion) guardarSesion(datos); }).catch((e) => {
+    // Solo un rechazo de la sesión (400/401/403) la cierra; una falla pasajera la deja para reintentar.
+    if (gen === estado.generacion && [400, 401, 403].includes(e.estadoHttp)) cerrarSesionLocal("Tu sesión se cerró. Ingresa de nuevo.");
     throw e;
   }).finally(() => { renovando = null; });
   await renovando;
 }
 
 function cerrarSesionLocal(mensaje = "") {
+  estado.generacion++;
   estado.sesion = null;
   estado.perfil = null;
   estado.productos = [];
   estado.turno = null;
   estado.carrito = new Map();
-  estado.llave = null;
+  estado.pendiente = null;
+  estado.recibido = "";
+  estado.datosListos = false;
   localStorage.removeItem(LLAVE_SESION);
   estado.mensajeIngreso = mensaje;
   if (!location.hash.startsWith("#/ingresar")) location.hash = "#/ingresar";
@@ -194,8 +233,13 @@ function cerrarSesionLocal(mensaje = "") {
 
 /* ---------- Datos ---------- */
 
+// Cada carga descarta su resultado si mientras tanto se salió de la cuenta.
 async function cargarProductos() {
-  estado.productos = await rest("product?select=id,name,code,price,cost,stock,active,favorite&order=name.asc") || [];
+  const gen = estado.generacion;
+  const filas = await todas("product?select=id,name,code,price,cost,stock,active,favorite&order=name.asc,id.asc");
+  if (gen !== estado.generacion) return;
+  estado.productos = filas;
+  if (estado.pendiente) return; // el cobro pendiente se resuelve tal como se envió
   // Lo que ya no existe o quedó inactivo sale del carrito.
   for (const id of [...estado.carrito.keys()]) {
     const p = estado.productos.find((x) => x.id === id);
@@ -205,25 +249,37 @@ async function cargarProductos() {
 }
 
 async function cargarTurno() {
+  const gen = estado.generacion;
   const filas = await rest("shift_summary?select=*&status=eq.open&limit=1") || [];
-  estado.turno = filas[0] || null;
+  if (gen === estado.generacion) estado.turno = filas[0] || null;
 }
 
 async function cargarPerfil() {
+  const gen = estado.generacion;
   const filas = await rest("profiles?select=display_name,shop_name&limit=1") || [];
-  estado.perfil = filas[0] || {};
+  if (gen === estado.generacion) estado.perfil = filas[0] || {};
 }
 
 function llaveCarrito() { return "cattleya.carrito." + (estado.sesion?.user?.id || ""); }
 function guardarCarrito() {
   if (!estado.sesion) return;
-  localStorage.setItem(llaveCarrito(), JSON.stringify({ items: [...estado.carrito], pago: estado.pago }));
+  localStorage.setItem(llaveCarrito(), JSON.stringify({ items: [...estado.carrito], pago: estado.pago, pendiente: estado.pendiente }));
 }
 function leerCarrito() {
   try {
     const d = JSON.parse(localStorage.getItem(llaveCarrito()) || "null");
-    if (d) { estado.carrito = new Map(d.items); estado.pago = d.pago === "nequi" ? "nequi" : "efectivo"; }
-  } catch { estado.carrito = new Map(); }
+    if (d) {
+      estado.carrito = new Map(d.items);
+      estado.pago = d.pago === "nequi" ? "nequi" : "efectivo";
+      estado.pendiente = d.pendiente && d.pendiente.llave ? d.pendiente : null;
+    }
+  } catch { estado.carrito = new Map(); estado.pendiente = null; }
+}
+
+// ¿Quedó registrada la venta de esa llave? Devuelve la venta o null.
+async function ventaDeLlave(llave) {
+  const filas = await rest("sale?select=id,total,cash,nequi,received,change_given&idempotency_key=eq." + encodeURIComponent(llave) + "&limit=1") || [];
+  return filas[0] || null;
 }
 
 /* ---------- Armazón ---------- */
@@ -251,6 +307,11 @@ function armazon(actual, ...contenido) {
 }
 
 async function salir() {
+  if (estado.pendiente) {
+    avisar("Hay un cobro sin confirmar. Resuélvelo en Vender antes de salir.");
+    location.hash = "#/vender";
+    return;
+  }
   if (estado.carrito.size && !(await confirmar("Tienes productos en el carrito. ¿Salir de todos modos?", "Salir"))) return;
   const token = estado.sesion?.access_token;
   localStorage.removeItem(llaveCarrito());
@@ -402,7 +463,9 @@ function vistaOlvide() {
         ev.preventDefault();
         boton.disabled = true;
         try {
-          await pedir("/auth/v1/recover", { metodo: "POST", conSesion: false, cuerpo: { email: correo.value.trim() } });
+          // El enlace vuelve a esta app si su dirección está en «Redirect URLs» de Supabase Auth.
+          const volver = encodeURIComponent(location.origin + location.pathname);
+          await pedir("/auth/v1/recover?redirect_to=" + volver, { metodo: "POST", conSesion: false, cuerpo: { email: correo.value.trim() } });
           nota.className = "exito";
           nota.textContent = "Si ese correo tiene cuenta, te llegará un enlace para cambiar la contraseña. Revisa también la carpeta de spam.";
         } catch (e) {
@@ -414,16 +477,57 @@ function vistaOlvide() {
     }, h("label", { for: "correo" }, "Correo de tu cuenta"), correo, nota, h("div", { style: "margin-top:16px" }, boton)))];
 }
 
+// Pantalla a la que llega el enlace del correo de recuperación.
+function vistaClaveNueva() {
+  const error = h("div", { class: "error oculto", role: "alert" });
+  const clave = h("input", { id: "clave", type: "password", autocomplete: "new-password", required: true });
+  const reglas = h("ul", { class: "ayuda", style: "margin:6px 0 0;padding-left:18px" });
+  const pintarReglas = () => reglas.replaceChildren(...REGLAS_CLAVE.map(([ok, t]) =>
+    h("li", { style: ok(clave.value) ? "color:var(--verde)" : "" }, (ok(clave.value) ? "✓ " : "") + t)));
+  clave.addEventListener("input", pintarReglas);
+  pintarReglas();
+  const boton = h("button", { class: "principal", type: "submit" }, "Guardar contraseña");
+  return [h("main", {},
+    h("h1", {}, "Contraseña nueva"),
+    h("form", {
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        error.classList.add("oculto");
+        const fallas = REGLAS_CLAVE.filter(([ok]) => !ok(clave.value)).map(([, t]) => t);
+        if (fallas.length) { error.textContent = "A la contraseña le falta: " + fallas.join(", ") + "."; error.classList.remove("oculto"); return; }
+        boton.disabled = true;
+        try {
+          const usuario = await pedir("/auth/v1/user", { metodo: "PUT", token: estado.recuperacion.access_token, cuerpo: { password: clave.value } });
+          guardarSesion({ ...estado.recuperacion, user: usuario });
+          estado.recuperacion = null;
+          await iniciarDatos();
+          avisar("Contraseña cambiada.");
+          location.hash = "#/vender";
+        } catch (e) {
+          error.textContent = [401, 403].includes(e.estadoHttp) || e.codigo === "bad_jwt"
+            ? "El enlace venció o no es válido. Pide otro en «Olvidé mi contraseña»." : mensajeDe(e);
+          error.classList.remove("oculto");
+          boton.disabled = false;
+        }
+      },
+    }, h("label", { for: "clave" }, "Escribe tu contraseña nueva"), clave, h("p", { class: "ayuda" }, "Debe tener:"), reglas,
+    error, h("div", { style: "margin-top:16px" }, boton)))];
+}
+
 /* ---------- Vender (carrito) ---------- */
 
+// Mientras se cobra, o mientras hay un cobro sin resultado claro, el carrito no cambia: así el
+// reintento envía exactamente lo mismo con la misma llave y nunca registra la venta dos veces.
+const carritoBloqueado = () => estado.cobrando || !!estado.pendiente;
+
 function cambiarCarrito(id, cantidad) {
+  if (carritoBloqueado()) return;
   const p = estado.productos.find((x) => x.id === id);
   if (!p) return;
   const tope = Math.min(1000, p.stock === null || p.stock === undefined ? 1000 : p.stock);
   const nueva = Math.max(0, Math.min(tope, cantidad));
   if (cantidad > tope) avisar(p.stock !== null && p.stock !== undefined ? "Solo quedan " + p.stock + " de " + p.name + "." : "Máximo 1.000 por producto.");
   if (nueva === 0) estado.carrito.delete(id); else estado.carrito.set(id, nueva);
-  estado.llave = null; // el carrito cambió: es otra venta
   guardarCarrito();
 }
 
@@ -436,6 +540,30 @@ function totalCarrito() {
   return { total, unidades };
 }
 
+// La venta quedó: limpia el carrito y muestra lo que de verdad registró la base.
+async function ventaHecha(intento, idVenta, venta) {
+  if (!venta && idVenta) {
+    venta = await rest("sale?select=id,total,cash,nequi,received,change_given&id=eq." + encodeURIComponent(idVenta))
+      .then((f) => (f && f[0]) || null).catch(() => null);
+  }
+  estado.carrito.clear(); estado.recibido = ""; estado.pendiente = null; guardarCarrito();
+  const total = venta ? Number(venta.total) : intento.total;
+  const cambio = venta ? Number(venta.change_given) : 0;
+  const texto = "Venta registrada por " + pesos(total) + (cambio > 0 ? " · Cambio " + pesos(cambio) : "");
+  if (venta && total !== intento.total) {
+    avisar("Ojo: un precio cambió. " + texto + " (en pantalla decía " + pesos(intento.total) + ").", 12000);
+  } else avisar(texto);
+  await Promise.all([cargarProductos(), cargarTurno()]).catch(() => {});
+}
+
+// Al abrir la app con un cobro pendiente guardado: pregunta a la base si quedó.
+async function resolverPendiente() {
+  const intento = estado.pendiente;
+  if (!intento) return;
+  const venta = await ventaDeLlave(intento.llave).catch(() => undefined);
+  if (venta) await ventaHecha(intento, venta.id, venta);
+}
+
 function vistaVender() {
   const buscador = h("input", { type: "search", placeholder: "Busca por nombre o código", "aria-label": "Buscar producto", enterkeyhint: "search", autocomplete: "off" });
   const lista = h("ul", { class: "lista", "aria-label": "Productos" });
@@ -444,6 +572,7 @@ function vistaVender() {
 
   function pintarLista() {
     const q = sinTildes(buscador.value.trim());
+    const bloqueado = carritoBloqueado();
     let activos = estado.productos.filter((p) => p.active);
     if (q) activos = activos.filter((p) => sinTildes(p.name).includes(q) || sinTildes(p.code).includes(q));
     else activos = [...activos].sort((a, b) => (b.favorite - a.favorite) || ((estado.carrito.has(b.id) ? 1 : 0) - (estado.carrito.has(a.id) ? 1 : 0)) || a.name.localeCompare(b.name, "es"));
@@ -461,81 +590,118 @@ function vistaVender() {
           h("div", { class: "nombre" }, (p.favorite ? "★ " : "") + p.name),
           h("div", { class: "detalle" }, pesos(p.price) + quedan + (p.code ? " · " + p.code : ""))),
         q2 ? h("div", { class: "cantidad" },
-          h("button", { class: "redondo", "aria-label": "Quitar uno de " + p.name, onclick: () => { cambiarCarrito(p.id, q2 - 1); pintarTodo(); } }, "−"),
+          h("button", { class: "redondo", "aria-label": "Quitar uno de " + p.name, disabled: bloqueado, onclick: () => { cambiarCarrito(p.id, q2 - 1); pintarTodo(); } }, "−"),
           h("span", { "aria-label": q2 + " en el carrito" }, q2),
-          h("button", { class: "redondo", "aria-label": "Agregar uno de " + p.name, disabled: agotado || (p.stock != null && q2 >= p.stock), onclick: () => { cambiarCarrito(p.id, q2 + 1); pintarTodo(); } }, "+"))
-          : h("button", { class: "redondo", "aria-label": "Agregar " + p.name, disabled: agotado, onclick: () => { cambiarCarrito(p.id, 1); pintarTodo(); } }, agotado ? "0" : "+"));
+          h("button", { class: "redondo", "aria-label": "Agregar uno de " + p.name, disabled: bloqueado || agotado || (p.stock != null && q2 >= p.stock) || q2 >= 1000, onclick: () => { cambiarCarrito(p.id, q2 + 1); pintarTodo(); } }, "+"))
+          : h("button", { class: "redondo", "aria-label": "Agregar " + p.name, disabled: bloqueado || agotado, onclick: () => { cambiarCarrito(p.id, 1); pintarTodo(); } }, agotado ? "0" : "+"));
     }));
   }
 
   function pintarPanel() {
     const { total, unidades } = totalCarrito();
-    const recibido = leerPesos(estado.recibido);
-    const efectivo = estado.pago === "efectivo";
-    const falta = efectivo && recibido !== null && recibido > 0 && recibido < total;
+    const pendiente = estado.pendiente;
+    const bloqueado = carritoBloqueado();
+    const efectivo = (pendiente ? pendiente.pago : estado.pago) === "efectivo";
     const inputRecibido = h("input", {
-      inputmode: "numeric", placeholder: "Recibido (opcional)", "aria-label": "Efectivo recibido", value: estado.recibido,
+      inputmode: "numeric", placeholder: "Recibido (opcional)", "aria-label": "Efectivo recibido",
+      value: pendiente ? (pendiente.recibido ? pendiente.recibido.toLocaleString("es-CO") : "") : estado.recibido,
+      disabled: bloqueado,
       oninput: (ev) => { estado.recibido = ev.target.value; pintarCambio(); },
     });
     const cambio = h("p", { class: "cambio", "aria-live": "polite" });
-    const boton = h("button", { class: "principal", disabled: !unidades || estado.cobrando, onclick: cobrar },
-      estado.cobrando ? "Cobrando…" : "Cobrar " + pesos(total));
+    const boton = h("button", { class: "principal", onclick: cobrar },
+      estado.cobrando ? "Cobrando…" : pendiente ? "Reintentar cobro de " + pesos(pendiente.total) : "Cobrar " + pesos(total));
+    const elegir = (pago) => () => { if (!bloqueado && estado.pago !== pago) { estado.pago = pago; guardarCarrito(); pintarPanel(); } };
     function pintarCambio() {
-      const r = leerPesos(estado.recibido);
+      const r = pendiente ? pendiente.recibido : leerPesos(estado.recibido);
+      const base = pendiente ? pendiente.total : total;
+      let invalido = false;
+      cambio.style.color = "";
       if (!efectivo || r === null || r === 0) cambio.textContent = "";
-      else if (r < total) { cambio.textContent = "Faltan " + pesos(total - r); cambio.style.color = "var(--rojo)"; }
-      else { cambio.textContent = "Cambio: " + pesos(r - total); cambio.style.color = ""; }
-      boton.disabled = !unidades || estado.cobrando || (r !== null && r > 0 && r < total);
+      else if (!esNumero(r)) { cambio.textContent = "Escribe el recibido solo con números, por ejemplo 20.000"; cambio.style.color = "var(--rojo)"; invalido = true; }
+      else if (r < base) { cambio.textContent = "Faltan " + pesos(base - r); cambio.style.color = "var(--rojo)"; invalido = true; }
+      else cambio.textContent = "Cambio: " + pesos(r - base);
+      boton.disabled = estado.cobrando || (!pendiente && (!unidades || (efectivo && invalido)));
     }
     panel.replaceChildren(
+      pendiente ? h("div", { class: "alerta" },
+        "No llegó la confirmación del último cobro. Toca «Reintentar cobro»: si la venta ya quedó, no se cobra dos veces.",
+        h("div", {}, h("button", { class: "enlace", disabled: estado.cobrando, onclick: descartar }, "Revisar si quedó y desbloquear el carrito"))) : null,
       h("div", { class: "total" },
         h("span", {}, unidades ? unidades + (unidades === 1 ? " producto" : " productos") : "Carrito vacío",
-          unidades ? h("button", { class: "enlace", style: "margin-left:10px", onclick: vaciar }, "Vaciar") : ""),
-        h("span", { class: "n" }, pesos(total))),
+          unidades && !bloqueado ? h("button", { class: "enlace", style: "margin-left:10px", onclick: vaciar }, "Vaciar") : ""),
+        h("span", { class: "n" }, pesos(pendiente ? pendiente.total : total))),
       h("div", { class: "medios", role: "group", "aria-label": "Medio de pago" },
-        h("button", { "aria-pressed": String(efectivo), onclick: () => { estado.pago = "efectivo"; estado.llave = null; guardarCarrito(); pintarPanel(); } }, "Efectivo"),
-        h("button", { "aria-pressed": String(!efectivo), onclick: () => { estado.pago = "nequi"; estado.llave = null; guardarCarrito(); pintarPanel(); } }, "Nequi")),
+        h("button", { "aria-pressed": String(efectivo), disabled: bloqueado && !efectivo, onclick: elegir("efectivo") }, "Efectivo"),
+        h("button", { "aria-pressed": String(!efectivo), disabled: bloqueado && efectivo, onclick: elegir("nequi") }, "Nequi")),
       efectivo ? inputRecibido : h("p", { class: "sutil" }, "Revisa en tu Nequi que el pago llegó antes de cobrar."),
       cambio,
       boton);
     pintarCambio();
-    if (falta) boton.disabled = true;
   }
 
   function pintarTodo() { pintarLista(); pintarPanel(); pintarPestanaCarrito(); }
 
   async function vaciar() {
-    if (!(await confirmar("¿Vaciar el carrito?", "Vaciar"))) return;
-    estado.carrito.clear(); estado.recibido = ""; estado.llave = null; guardarCarrito(); pintarTodo();
+    if (carritoBloqueado() || !(await confirmar("¿Vaciar el carrito?", "Vaciar"))) return;
+    estado.carrito.clear(); estado.recibido = ""; guardarCarrito(); pintarTodo();
+  }
+
+  async function descartar() {
+    const intento = estado.pendiente;
+    if (!intento || estado.cobrando) return;
+    estado.cobrando = true; pintarPanel();
+    try {
+      const venta = await ventaDeLlave(intento.llave);
+      if (venta) await ventaHecha(intento, venta.id, venta);
+      else {
+        estado.pendiente = null; guardarCarrito();
+        mensaje.className = "exito"; mensaje.textContent = "Esa venta no había quedado. Ya puedes cambiar el carrito o cobrar de nuevo.";
+      }
+    } catch (e) {
+      mensaje.className = "error"; mensaje.textContent = "No pude revisar: " + mensajeDe(e);
+    } finally {
+      estado.cobrando = false; pintarTodo();
+    }
   }
 
   async function cobrar() {
-    const { total } = totalCarrito();
-    if (!estado.carrito.size || estado.cobrando) return;
-    const recibido = estado.pago === "efectivo" ? leerPesos(estado.recibido) : null;
-    if (recibido !== null && recibido > 0 && recibido < total) { mensaje.className = "error"; mensaje.textContent = "El efectivo recibido es menor que el total."; return; }
-    estado.llave = estado.llave || nuevaLlave();
-    estado.cobrando = true; mensaje.className = ""; mensaje.textContent = ""; pintarPanel();
+    if (estado.cobrando) return;
+    let intento = estado.pendiente;
+    if (!intento) {
+      const { total } = totalCarrito();
+      if (!estado.carrito.size) return;
+      const recibido = estado.pago === "efectivo" ? leerPesos(estado.recibido) : null;
+      if (recibido !== null && (!esNumero(recibido) || (recibido > 0 && recibido < total))) {
+        mensaje.className = "error"; mensaje.textContent = "Revisa el efectivo recibido."; return;
+      }
+      // Se guarda ANTES de enviar: si la página se cierra sin respuesta, al volver se resuelve con la misma llave.
+      intento = {
+        llave: nuevaLlave(),
+        items: [...estado.carrito].map(([product_id, qty]) => ({ product_id, qty })),
+        pago: estado.pago,
+        recibido: recibido && recibido > 0 ? recibido : null,
+        total,
+      };
+      estado.pendiente = intento; guardarCarrito();
+    }
+    estado.cobrando = true; mensaje.className = ""; mensaje.textContent = ""; pintarTodo();
     try {
-      await rest("rpc/registrar_venta_carrito", {
+      const idVenta = await rest("rpc/registrar_venta_carrito", {
         metodo: "POST",
-        cuerpo: {
-          p_items: [...estado.carrito].map(([product_id, qty]) => ({ product_id, qty })),
-          p_payment: estado.pago,
-          p_received: recibido && recibido > 0 ? recibido : null,
-          p_key: estado.llave,
-        },
+        cuerpo: { p_items: intento.items, p_payment: intento.pago, p_received: intento.recibido, p_key: intento.llave },
       });
-      const cambio = recibido && recibido > total ? " · Cambio " + pesos(recibido - total) : "";
-      avisar("Venta registrada por " + pesos(total) + cambio);
-      estado.carrito.clear(); estado.recibido = ""; estado.llave = null; guardarCarrito();
-      await Promise.all([cargarProductos(), cargarTurno()]).catch(() => {});
+      await ventaHecha(intento, idVenta, null);
     } catch (e) {
       mensaje.className = "error";
-      mensaje.textContent = e.red
-        ? "No hubo respuesta. Toca Cobrar de nuevo: si la venta ya quedó, no se cobra dos veces."
-        : mensajeDe(e);
-      if (!e.red) { estado.llave = null; await cargarProductos().catch(() => {}); }
+      if (rechazoSeguro(e)) {
+        // La base rechazó la venta antes de guardarla: se puede corregir el carrito.
+        estado.pendiente = null; guardarCarrito();
+        mensaje.textContent = mensajeDe(e);
+        await cargarProductos().catch(() => {});
+      } else {
+        mensaje.textContent = mensajeDe(e) + " Si la venta ya quedó, reintentar no la cobra dos veces.";
+      }
     } finally {
       estado.cobrando = false;
       pintarTodo();
@@ -546,12 +712,12 @@ function vistaVender() {
   buscador.addEventListener("keydown", (ev) => {
     if (ev.key !== "Enter") return;
     ev.preventDefault();
+    if (carritoBloqueado()) return;
     const q = sinTildes(buscador.value.trim());
     if (!q) return;
     const activos = estado.productos.filter((p) => p.active);
-    const exacto = activos.find((p) => p.code && sinTildes(p.code) === q)
-      || (activos.filter((p) => sinTildes(p.name).includes(q) || sinTildes(p.code).includes(q)).length === 1
-        ? activos.find((p) => sinTildes(p.name).includes(q) || sinTildes(p.code).includes(q)) : null);
+    const coinciden = activos.filter((p) => sinTildes(p.name).includes(q) || sinTildes(p.code).includes(q));
+    const exacto = activos.find((p) => p.code && sinTildes(p.code) === q) || (coinciden.length === 1 ? coinciden[0] : null);
     if (exacto) { cambiarCarrito(exacto.id, (estado.carrito.get(exacto.id) || 0) + 1); buscador.value = ""; pintarTodo(); }
   });
 
@@ -612,6 +778,7 @@ function vistaProducto(id) {
   const favorito = h("input", { type: "checkbox", id: "favorito", checked: p.favorite });
   const activo = h("input", { type: "checkbox", id: "activo", checked: p.active });
   const boton = h("button", { class: "principal", type: "submit" }, nuevo ? "Crear producto" : "Guardar cambios");
+  const idNuevo = nuevaLlave();
   const val = (k) => document.getElementById(k).value.trim();
 
   const formulario = h("form", {
@@ -622,24 +789,41 @@ function vistaProducto(id) {
       const nombre = val("nombre");
       const precio = leerPesos(val("precio"));
       const costo = leerPesos(val("costo"));
-      const existencias = val("existencias") === "" ? null : Number(soloDigitos(val("existencias")));
+      const textoExistencias = val("existencias");
+      if (textoExistencias !== "" && !/^\d{1,9}$/.test(textoExistencias)) return mostrar("Las existencias van en números enteros, sin puntos ni letras. Déjalo vacío para no llevar control.");
+      const existencias = textoExistencias === "" ? null : Number(textoExistencias);
       if (!nombre) return mostrar("Escribe el nombre del producto.");
       if (precio === null) return mostrar("Escribe el precio de venta.");
+      if (!esNumero(precio)) return mostrar("El precio va en pesos enteros, por ejemplo 2.500, sin centavos ni signos.");
+      if (costo !== null && !esNumero(costo)) return mostrar("El costo va en pesos enteros, por ejemplo 1.800, sin centavos ni signos.");
       if (costo !== null && costo > precio) {
         if (!(await confirmar("El costo (" + pesos(costo) + ") es mayor que el precio (" + pesos(precio) + "). ¿Guardar así?", "Guardar"))) return;
       }
-      const fila = { name: nombre, code: val("codigo") || null, price: precio, cost: costo, stock: existencias, favorite: favorito.checked, active: activo.checked };
+      const fila = { name: nombre, code: val("codigo") || null, price: precio, cost: costo, favorite: favorito.checked, active: activo.checked };
+      // Las existencias solo se envían si se cambiaron: así no se pisan las ventas que hizo otra caja.
+      if (nuevo || existencias !== (p.stock ?? null)) fila.stock = existencias;
       boton.disabled = true;
       try {
-        if (nuevo) await rest("product", { metodo: "POST", cuerpo: fila, encabezados: { Prefer: "return=minimal" } });
-        else await rest("product?id=eq." + encodeURIComponent(p.id), { metodo: "PATCH", cuerpo: fila, encabezados: { Prefer: "return=minimal" } });
-        await cargarProductos();
-        avisar(nuevo ? "Producto creado." : "Cambios guardados.");
-        location.hash = "#/productos";
+        if (nuevo) {
+          try {
+            // El id lo pone la app: si se pierde la respuesta, el reintento no crea un producto repetido.
+            await rest("product", { metodo: "POST", cuerpo: { id: idNuevo, ...fila }, encabezados: { Prefer: "return=minimal" } });
+          } catch (e) {
+            const yaEsta = e.codigo === "23505" && await rest("product?select=id&id=eq." + idNuevo).then((f) => f && f.length > 0).catch(() => false);
+            if (!yaEsta) throw e;
+          }
+        } else {
+          await rest("product?id=eq." + encodeURIComponent(p.id), { metodo: "PATCH", cuerpo: fila, encabezados: { Prefer: "return=minimal" } });
+        }
       } catch (e) {
         mostrar(e.codigo === "23505" ? "Ya tienes otro producto con ese código." : mensajeDe(e));
         boton.disabled = false;
+        return;
       }
+      // Ya quedó guardado: si falla la recarga, igual se dice que quedó.
+      await cargarProductos().catch(() => {});
+      avisar(nuevo ? "Producto creado." : "Cambios guardados.");
+      location.hash = "#/productos";
     },
   },
   ...entrada("nombre", "Nombre", p.name, { required: true, maxlength: "120" }),
@@ -677,6 +861,7 @@ async function vistaCaja() {
         ev.preventDefault();
         error.classList.add("oculto");
         const valor = leerPesos(base.value) ?? 0;
+        if (!esNumero(valor)) { error.textContent = "Escribe la base en pesos enteros, por ejemplo 50.000."; error.classList.remove("oculto"); return; }
         if (!(await confirmar("¿Abrir el turno con " + pesos(valor) + " de base en efectivo?", "Abrir turno"))) return;
         boton.disabled = true;
         try {
@@ -712,7 +897,11 @@ async function vistaCaja() {
     const concepto = h("input", { id: "concepto", maxlength: "120", placeholder: "Ej: hielo, bolsas, transporte" });
     const valorG = h("input", { id: "valorg", inputmode: "numeric", placeholder: "Ej: 8.000" });
     const medioG = h("select", { id: "mediog" }, h("option", { value: "efectivo" }, "Efectivo de la caja"), h("option", { value: "nequi" }, "Nequi"));
-    let llaveGasto = nuevaLlave();
+    // Gasto enviado sin respuesta clara: se guarda con su llave. Si se reenvía igual, la base no lo
+    // repite; si se cambió, primero se revisa si el anterior quedó.
+    const llaveGastoGuardado = "cattleya.gasto." + (estado.sesion?.user?.id || "");
+    const leerGasto = () => { try { return JSON.parse(localStorage.getItem(llaveGastoGuardado) || "null"); } catch { return null; } };
+    const guardarGasto = (g) => g ? localStorage.setItem(llaveGastoGuardado, JSON.stringify(g)) : localStorage.removeItem(llaveGastoGuardado);
     const botonG = h("button", { type: "submit" }, "Anotar gasto");
     contenido.push(h("details", { class: "tarjeta" },
       h("summary", { style: "font-weight:700;cursor:pointer" }, "Anotar un gasto"),
@@ -721,19 +910,33 @@ async function vistaCaja() {
           ev.preventDefault();
           errorG.classList.add("oculto");
           const monto = leerPesos(valorG.value);
-          if (!concepto.value.trim()) { errorG.textContent = "Escribe en qué se gastó."; errorG.classList.remove("oculto"); return; }
-          if (!monto) { errorG.textContent = "Escribe el valor del gasto."; errorG.classList.remove("oculto"); return; }
+          const fallar = (t) => { errorG.textContent = t; errorG.classList.remove("oculto"); botonG.disabled = false; };
+          if (!concepto.value.trim()) return fallar("Escribe en qué se gastó.");
+          if (!monto) return fallar("Escribe el valor del gasto.");
+          if (!esNumero(monto)) return fallar("El valor va en pesos enteros, por ejemplo 8.000.");
+          const datos = { concept: concepto.value.trim(), amount: monto, payment: medioG.value };
           botonG.disabled = true;
+          let anterior = leerGasto();
+          if (anterior && (anterior.concept !== datos.concept || anterior.amount !== datos.amount || anterior.payment !== datos.payment)) {
+            try {
+              const f = await rest("expense?select=id&idempotency_key=eq." + encodeURIComponent(anterior.llave) + "&limit=1");
+              guardarGasto(null);
+              if (f && f.length) { avisar("El gasto anterior «" + anterior.concept + "» por " + pesos(anterior.amount) + " sí quedó anotado. Revisa antes de anotar otro.", 8000); pintar(); return; }
+              anterior = null;
+            } catch (e) { return fallar("No pude revisar el gasto anterior: " + mensajeDe(e)); }
+          }
+          const intento = anterior || { ...datos, llave: nuevaLlave() };
+          guardarGasto(intento);
           try {
-            await rest("expense", { metodo: "POST", cuerpo: { concept: concepto.value.trim(), amount: monto, payment: medioG.value, idempotency_key: llaveGasto }, encabezados: { Prefer: "return=minimal" } });
-            llaveGasto = nuevaLlave();
+            await rest("expense", { metodo: "POST", cuerpo: { ...datos, idempotency_key: intento.llave }, encabezados: { Prefer: "return=minimal" } });
+            guardarGasto(null);
             avisar("Gasto anotado: " + pesos(monto));
             pintar();
           } catch (e) {
-            if (e.codigo === "23505") { llaveGasto = nuevaLlave(); avisar("Ese gasto ya había quedado anotado."); pintar(); return; }
-            errorG.textContent = e.red ? "No hubo respuesta. Toca «Anotar gasto» de nuevo: no se anota dos veces." : mensajeDe(e);
-            errorG.classList.remove("oculto");
-            botonG.disabled = false;
+            // 23505 con la misma llave y los mismos datos: el envío anterior ya lo había guardado.
+            if (e.codigo === "23505") { guardarGasto(null); avisar("Ese gasto ya había quedado anotado."); pintar(); return; }
+            if (rechazoSeguro(e)) { guardarGasto(null); return fallar(mensajeDe(e)); }
+            fallar(mensajeDe(e) + " Toca «Anotar gasto» de nuevo sin cambiar nada: no se anota dos veces.");
           }
         },
       },
@@ -748,6 +951,7 @@ async function vistaCaja() {
     contado.addEventListener("input", () => {
       const c = leerPesos(contado.value);
       if (c === null) { diferencia.textContent = ""; return; }
+      if (!esNumero(c)) { diferencia.textContent = "Solo números, por ejemplo 120.000."; diferencia.style.color = "var(--rojo)"; return; }
       const d = c - Number(t.expected_cash);
       diferencia.textContent = d === 0 ? "Cuadra exacto." : d > 0 ? "Sobran " + pesos(d) + "." : "Faltan " + pesos(-d) + ".";
       diferencia.style.color = d === 0 ? "var(--verde)" : "var(--rojo)";
@@ -759,17 +963,27 @@ async function vistaCaja() {
         ev.preventDefault();
         errorC.classList.add("oculto");
         const c = leerPesos(contado.value);
-        if (c === null) { errorC.textContent = "Cuenta el efectivo de la caja y escríbelo antes de cerrar."; errorC.classList.remove("oculto"); return; }
-        const d = c - Number(t.expected_cash);
-        const texto = "Contaste " + pesos(c) + ". " + (d === 0 ? "Cuadra exacto." : d > 0 ? "Sobran " + pesos(d) + "." : "Faltan " + pesos(-d) + ".") + " ¿Cerrar el turno? Después no se puede cambiar.";
-        if (!(await confirmar(texto, "Cerrar turno"))) return;
+        const fallarC = (t) => { errorC.textContent = t; errorC.classList.remove("oculto"); botonC.disabled = false; };
+        if (c === null) return fallarC("Cuenta el efectivo de la caja y escríbelo antes de cerrar.");
+        if (!esNumero(c)) return fallarC("Escribe el efectivo en pesos enteros, por ejemplo 120.000.");
         botonC.disabled = true;
+        // Lo esperado se vuelve a leer: otra caja pudo vender o anotar gastos mientras se contaba.
+        let fresco;
+        try { fresco = ((await rest("shift_summary?select=*&shift_id=eq." + t.shift_id)) || [])[0]; }
+        catch (e) { return fallarC("No pude revisar el turno: " + mensajeDe(e)); }
+        if (!fresco || fresco.status !== "open") { avisar("Este turno ya lo cerró otra caja."); pintar(); return; }
+        const d = c - Number(fresco.expected_cash);
+        const cambio = Number(fresco.expected_cash) !== Number(t.expected_cash)
+          ? "Hubo movimientos mientras contabas: ahora deben haber " + pesos(fresco.expected_cash) + ". " : "";
+        const texto = cambio + "Contaste " + pesos(c) + ". " + (d === 0 ? "Cuadra exacto." : d > 0 ? "Sobran " + pesos(d) + "." : "Faltan " + pesos(-d) + ".") + " ¿Cerrar el turno? Después no se puede cambiar.";
+        if (!(await confirmar(texto, "Cerrar turno"))) { botonC.disabled = false; if (cambio) pintar(); return; }
         try {
-          await rest("shift?id=eq." + t.shift_id, { metodo: "PATCH", cuerpo: { status: "closed", counted_cash: c }, encabezados: { Prefer: "return=minimal" } });
+          const filas = await rest("shift?id=eq." + t.shift_id + "&status=eq.open", { metodo: "PATCH", cuerpo: { status: "closed", counted_cash: c }, encabezados: { Prefer: "return=representation" } });
+          if (!filas || !filas.length) { avisar("Este turno ya lo cerró otra caja; tu conteo no se guardó."); pintar(); return; }
           avisar("Turno cerrado.");
           pintar();
         } catch (e) {
-          errorC.textContent = mensajeDe(e); errorC.classList.remove("oculto"); botonC.disabled = false;
+          fallarC(mensajeDe(e));
         }
       },
     },
@@ -815,7 +1029,7 @@ async function vistaDia() {
   const hoy = hoyColombia();
   const [resumenes, ventas] = await Promise.all([
     rest("today_summary?select=*"),
-    rest("sale?select=items,total&local_day=eq." + hoy + "&limit=5000"),
+    todas("sale?select=items,total&local_day=eq." + hoy + "&order=created_at.asc,id.asc"),
   ]);
   const r = (resumenes && resumenes[0]) || { sales_total: 0, cash_total: 0, nequi_total: 0, expenses_total: 0, net_total: 0, sales_count: 0 };
   const costos = new Map(estado.productos.map((p) => [p.id, p.cost]));
@@ -858,8 +1072,12 @@ async function vistaDia() {
 /* ---------- Enrutador ---------- */
 
 async function iniciarDatos() {
+  const gen = estado.generacion;
   leerCarrito();
   await Promise.all([cargarPerfil(), cargarProductos(), cargarTurno()]);
+  if (gen !== estado.generacion) return;
+  estado.datosListos = true;
+  await resolverPendiente().catch(() => {});
 }
 
 let pintando = 0;
@@ -867,11 +1085,18 @@ async function pintar() {
   const turno = ++pintando;
   const app = document.getElementById("app");
   const ruta = location.hash || "#/vender";
+  if (ruta === "#/clave-nueva") {
+    if (!estado.recuperacion) { location.hash = estado.sesion ? "#/vender" : "#/ingresar"; return; }
+    if (turno === pintando) document.getElementById("app").replaceChildren(...vistaClaveNueva());
+    return;
+  }
   const publica = ["#/ingresar", "#/crear", "#/olvide"].includes(ruta);
   if (!estado.sesion && !publica) { location.hash = "#/ingresar"; return; }
   if (estado.sesion && publica) { location.hash = "#/vender"; return; }
   let vista;
   try {
+    // Si la carga del arranque falló (por ejemplo, sin internet), se reintenta aquí sin cerrar la sesión.
+    if (estado.sesion && !estado.datosListos) await iniciarDatos();
     if (ruta === "#/ingresar") vista = vistaIngresar();
     else if (ruta === "#/crear") vista = vistaCrear();
     else if (ruta === "#/olvide") vista = vistaOlvide();
@@ -893,16 +1118,35 @@ async function pintar() {
 
 window.addEventListener("hashchange", pintar);
 
+// El enlace del correo de recuperación llega como #access_token=...&type=recovery (o #error=...).
+function leerEnlaceDeCorreo() {
+  const fragmento = location.hash.replace(/^#/, "");
+  if (!/(^|&)(access_token|error)=/.test(fragmento)) return;
+  const d = new URLSearchParams(fragmento);
+  history.replaceState(null, "", location.pathname + location.search); // la llave no queda en la barra
+  if (d.get("error") || d.get("error_code")) {
+    estado.mensajeIngreso = "El enlace del correo venció o ya se usó. Pide otro en «Olvidé mi contraseña».";
+  } else if (d.get("type") === "recovery" && d.get("access_token")) {
+    const dura = Number(d.get("expires_in")) || 3600;
+    estado.recuperacion = {
+      access_token: d.get("access_token"), refresh_token: d.get("refresh_token"),
+      expires_at: Number(d.get("expires_at")) || Math.floor(Date.now() / 1000) + dura, user: null,
+    };
+    location.hash = "#/clave-nueva";
+  }
+}
+
 (async function arrancar() {
+  leerEnlaceDeCorreo();
   try {
     const guardada = JSON.parse(localStorage.getItem(LLAVE_SESION) || "null");
-    if (guardada && guardada.refresh_token) {
+    if (!estado.recuperacion && guardada && guardada.refresh_token) {
       estado.sesion = guardada;
       await iniciarDatos();
     }
-  } catch (e) {
-    if (!e.red) cerrarSesionLocal(estado.sesion ? "Tu sesión se cerró. Ingresa de nuevo." : "");
-    else estado.mensajeIngreso = mensajeDe(e);
+  } catch {
+    // Un rechazo de la sesión ya la cerró (cerrarSesionLocal). Otra falla deja la sesión y la
+    // pantalla muestra el error con «Reintentar».
   }
   pintar();
 })();

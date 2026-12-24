@@ -21,7 +21,7 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 .cargando { text-align: center; margin-top: 30vh; color: var(--gris); }
-main { max-width: 640px; margin: 0 auto; padding: 16px 16px 96px; }
+main { max-width: 640px; margin: 0 auto; padding: 16px 16px calc(96px + env(safe-area-inset-bottom)); }
 h1 { font-size: 1.6rem; margin: 8px 0 12px; }
 h2 { font-size: 1.1rem; margin: 22px 0 8px; }
 p { margin: 6px 0; }
@@ -35,7 +35,7 @@ p { margin: 6px 0; }
   padding: 10px 16px; background: var(--vino); color: #fff;
 }
 .barra .tienda { font-weight: 700; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.barra button { color: #fff; border-color: rgba(255,255,255,.5); }
+.barra button, .barra .boton { color: #fff; background: transparent; border-color: rgba(255,255,255,.5); }
 nav.pestanas {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 5;
   display: grid; grid-template-columns: repeat(4, 1fr);
@@ -106,14 +106,14 @@ button.redondo { width: 44px; height: 44px; padding: 0; border-radius: 50%; font
 .exito { background: #e3f4ea; color: var(--verde); }
 .alerta { background: #fff4dc; color: var(--ambar); }
 #aviso {
-  position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 20;
+  position: fixed; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 20;
   max-width: 92vw; padding: 12px 16px; border-radius: 12px; background: var(--tinta); color: #fff; font-weight: 600;
   box-shadow: 0 6px 24px rgba(0,0,0,.2);
 }
 
 /* Carrito */
 .cobro {
-  position: sticky; bottom: 64px; z-index: 4;
+  position: sticky; bottom: calc(64px + env(safe-area-inset-bottom)); z-index: 4;
   background: #fff; border: 1px solid var(--linea); border-radius: 18px 18px 14px 14px;
   padding: 14px; margin-top: 14px; box-shadow: 0 -6px 18px rgba(122,31,92,.08);
 }

@@ -1,0 +1,11 @@
+{
+  "name": "Cattleya · Caja de la tienda",
+  "short_name": "Cattleya",
+  "lang": "es-CO",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fbf6f9",
+  "theme_color": "#7a1f5c",
+  "icons": [{ "src": "icono.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

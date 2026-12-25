@@ -1,0 +1,42 @@
+# Netlify publica solo la tienda, en /tienda/. Lo demás del repo (docs, supabase, skills) no queda público.
+# No hay compilación real: solo copia la carpeta.
+[build]
+  base = ""
+  command = "rm -rf _sitio && mkdir -p _sitio && cp -R tienda _sitio/tienda && rm -f _sitio/tienda/netlify.toml"
+  publish = "_sitio"
+
+# La raíz lleva a la tienda.
+[[redirects]]
+  from = "/"
+  to = "/tienda/"
+  status = 302
+
+[[headers]]
+  for = "/tienda/*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'self'; connect-src https://qfqnjfaxvxeoartgsngg.supabase.co; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "no-referrer"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+
+# Que cada actualización llegue de una vez, sin quedarse en caché.
+[[headers]]
+  for = "/tienda/"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/tienda/*.html"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/tienda/*.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/tienda/*.css"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/tienda/manifest.webmanifest"
+  [headers.values]
+    Content-Type = "application/manifest+json"

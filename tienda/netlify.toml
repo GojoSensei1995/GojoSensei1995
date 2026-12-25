@@ -1,5 +1,5 @@
-# Al conectar el repositorio en Netlify, pon «Base directory» = tienda.
-# No hay paso de compilación: son archivos estáticos.
+# Referencia de los encabezados de la tienda.
+# Con el repo conectado manda el netlify.toml de la raíz.
 [build]
   publish = "."
 
